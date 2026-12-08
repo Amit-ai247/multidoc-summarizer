@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Multi-Document Summarizer</title>
+<style>
+:root{--bg:#f6f7fb;--card:#fff;--ink:#1f2340;--mute:#5b6180;--line:#e3e5f0;--accent:#6c4df6;--accent2:#12a594;--warn:#f26b5b}
+@media (prefers-color-scheme:dark){:root{--bg:#14162a;--card:#1c1f38;--ink:#edeef7;--mute:#a2a7c4;--line:#2d3154}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif}
+.wrap{max-width:860px;margin:0 auto;padding:28px 16px 64px}
+header h1{font-size:24px;margin:0 0 4px}
+header p{color:var(--mute);margin:0 0 20px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+label{display:block;font-size:13px;font-weight:600;margin-bottom:6px}
+textarea{width:100%;min-height:110px;padding:10px;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;font:inherit;resize:vertical}
+input[type=password]{width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;font:inherit}
+.doc{margin-bottom:12px}
+.doc-head{display:flex;justify-content:space-between;align-items:center}
+button{font:inherit;border:0;border-radius:8px;padding:9px 16px;cursor:pointer}
+.primary{background:var(--accent);color:#fff;font-weight:600}
+.primary:disabled{opacity:.55;cursor:not-allowed}
+.ghost{background:transparent;color:var(--accent);padding:4px 8px;font-size:13px}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px}
+.modes{display:flex;gap:6px;background:var(--bg);padding:4px;border-radius:9px;border:1px solid var(--line)}
+.modes button{background:transparent;color:var(--mute);font-size:13px;padding:6px 12px}
+.modes button.on{background:var(--accent);color:#fff;font-weight:600}
+.hint{font-size:12.5px;color:var(--mute);margin-top:6px}
+.summary{background:linear-gradient(135deg,rgba(108,77,246,.1),rgba(18,165,148,.1));border-left:4px solid var(--accent);padding:14px;border-radius:8px;font-size:16px}
+.stats{display:flex;gap:18px;flex-wrap:wrap;font-size:13px;color:var(--mute);margin-top:12px}
+.stats b{color:var(--ink);font-size:16px;display:block}
+.sent{border-bottom:1px solid var(--line);padding:9px 0;font-size:14px}
+.sent:last-child{border:0}
+.tag{display:inline-block;font-size:11px;font-weight:700;color:#fff;background:var(--accent2);border-radius:10px;padding:1px 8px;margin-right:8px}
+.err{background:rgba(242,107,91,.12);border-left:4px solid var(--warn);padding:12px;border-radius:8px}
+details summary{cursor:pointer;font-weight:600;font-size:14px}
+.hidden{display:none}
+.spin{display:inline-block;width:14px;height:14px;border:2px solid rgba(255,255,255,.4);border-top-color:#fff;border-radius:50%;animation:s .7s linear infinite;vertical-align:-2px;margin-right:6px}
+@keyframes s{to{transform:rotate(360deg)}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Multi-Document Summarizer</h1>
+    <p>Paste several articles about the same event. TextRank ranks the sentences, MMR removes the repeated ones, and the abstractive stage rewrites them into one summary.</p>
+  </header>
+
+  <div class="card">
+    <div id="docs"></div>
+    <button class="ghost" id="add">+ Add another document</button>
+
+    <div class="row">
+      <div class="modes">
+        <button id="m-ex" class="on">Extractive (no key)</button>
+        <button id="m-full">Full pipeline</button>
+      </div>
+      <div class="modes">
+        <button id="len-s">Short</button>
+        <button id="len-m" class="on">Medium</button>
+        <button id="len-l">Detailed</button>
+      </div>
+      <button class="primary" id="go">Summarize</button>
+    </div>
+
+    <div id="keybox" class="hidden" style="margin-top:12px">
+      <label for="key">OpenAI API key</label>
+      <input id="key" type="password" placeholder="sk-..." autocomplete="off">
+      <div class="hint">Sent with this request only, never stored on the server. Kept in this browser tab until you close it.</div>
+    </div>
+    <div class="hint" id="modehint">Extractive mode picks the best sentences from your documents. It needs no key.</div>
+  </div>
+
+  <div id="out" aria-live="polite"></div>
+</div>
+
+<script>
+const SAMPLE = [
+ "The central bank raised interest rates by half a percent on Tuesday. Markets reacted calmly to the announcement. The governor said inflation remains the main concern for the coming year.",
+ "On Tuesday the central bank raised interest rates by half a percent. Analysts had expected the move for several weeks. Borrowing costs for home loans are likely to rise next month.",
+ "Interest rates were raised by half a percent by the central bank on Tuesday. Separately, the government announced a new highway project connecting the northern cities. Construction will begin next spring."
+];
+let mode = "extractive";
+let maxSentences = 6;
+const docsEl = document.getElementById("docs");
+const out = document.getElementById("out");
+
+function addDoc(value){
+  const i = docsEl.children.length + 1;
+  const wrap = document.createElement("div");
+  wrap.className = "doc";
+  const head = document.createElement("div");
+  head.className = "doc-head";
+  const lab = document.createElement("label");
+  lab.textContent = "Document " + i;
+  const rm = document.createElement("button");
+  rm.className = "ghost"; rm.textContent = "Remove";
+  rm.onclick = () => { wrap.remove(); renumber(); };
+  head.append(lab, rm);
+  const ta = document.createElement("textarea");
+  ta.value = value || "";
+  ta.placeholder = "Paste an article here...";
+  wrap.append(head, ta);
+  docsEl.append(wrap);
+}
+function renumber(){
+  [...docsEl.children].forEach((d,i) => d.querySelector("label").textContent = "Document " + (i+1));
+}
+SAMPLE.forEach(addDoc);
+document.getElementById("add").onclick = () => addDoc("");
+
+function setMode(m){
+  mode = m;
+  document.getElementById("m-ex").classList.toggle("on", m === "extractive");
+  document.getElementById("m-full").classList.toggle("on", m === "full");
+  document.getElementById("keybox").classList.toggle("hidden", m !== "full");
+  document.getElementById("modehint").textContent = m === "extractive"
+    ? "Extractive mode picks the best sentences from your documents. It needs no key."
+    : "Full pipeline: embeddings for sentence ranking, then a chat model rewrites the result.";
+}
+document.getElementById("m-ex").onclick = () => setMode("extractive");
+document.getElementById("m-full").onclick = () => setMode("full");
+
+const LENGTHS = {"len-s": 3, "len-m": 6, "len-l": 12};
+for (const id of Object.keys(LENGTHS)) {
+  document.getElementById(id).onclick = () => {
+    maxSentences = LENGTHS[id];
+    for (const other of Object.keys(LENGTHS)) {
+      document.getElementById(other).classList.toggle("on", other === id);
+    }
+  };
+}
+
+try { const k = sessionStorage.getItem("mds_key"); if (k) document.getElementById("key").value = k; } catch (e) {}
+fetch("/health").then(r => r.json()).then(h => {
+  if (h.server_key_configured) {
+    document.querySelector('label[for="key"]').textContent = "OpenAI API key (optional: the server has one)";
+  }
+}).catch(() => {});
+
+function show(node){ out.replaceChildren(node); }
+function errorCard(msg){
+  const d = document.createElement("div");
+  d.className = "card err"; d.textContent = msg;
+  return d;
+}
+
+document.getElementById("go").onclick = async () => {
+  const documents = [...docsEl.querySelectorAll("textarea")].map(t => t.value.trim()).filter(Boolean);
+  if (!documents.length) { show(errorCard("Please paste at least one document.")); return; }
+
+  const btn = document.getElementById("go");
+  btn.disabled = true;
+  const label = btn.textContent;
+  btn.replaceChildren(Object.assign(document.createElement("span"), {className:"spin"}), document.createTextNode("Working..."));
+
+  const headers = {"Content-Type": "application/json"};
+  if (mode === "full") {
+    const key = document.getElementById("key").value.trim();
+    if (key) { headers["X-OpenAI-Key"] = key; try { sessionStorage.setItem("mds_key", key); } catch (e) {} }
+  }
+
+  try {
+    const res = await fetch("/api/summarize", {
+      method: "POST", headers, body: JSON.stringify({documents, mode, max_sentences: maxSentences})
+    });
+    const body = await res.json();
+    if (!res.ok) {
+      const detail = typeof body.detail === "string" ? body.detail : "Request failed. Check your input and try again.";
+      show(errorCard(detail)); return;
+    }
+    render(body);
+  } catch (e) {
+    show(errorCard("Could not reach the server. Please try again."));
+  } finally {
+    btn.disabled = false; btn.textContent = label;
+  }
+};
+
+function render(body){
+  const frag = document.createDocumentFragment();
+
+  const card = document.createElement("div");
+  card.className = "card";
+  const h = document.createElement("label");
+  h.textContent = body.mode === "full" ? "Abstractive summary" : "Extractive summary";
+  const s = document.createElement("div");
+  s.className = "summary"; s.textContent = body.summary;
+  card.append(h, s);
+
+  const stats = document.createElement("div");
+  stats.className = "stats";
+  const pairs = [["Documents", body.stats.documents], ["Input words", body.stats.input_words],
+                 ["After Stage 1", body.stats.selected_words], ["Summary words", body.stats.summary_words]];
+  for (const [k, v] of pairs) {
+    const d = document.createElement("div");
+    const b = document.createElement("b"); b.textContent = v;
+    d.append(b, document.createTextNode(k));
+    stats.append(d);
+  }
+  card.append(stats);
+  frag.append(card);
+
+  if (body.selected.length) {
+    const det = document.createElement("details");
+    det.className = "card";
+    const sum = document.createElement("summary");
+    sum.textContent = "Sentences selected by Stage 1 (" + body.selected.length + ")";
+    det.append(sum);
+    for (const item of body.selected) {
+      const row = document.createElement("div");
+      row.className = "sent";
+      const tag = document.createElement("span");
+      tag.className = "tag"; tag.textContent = "doc " + item.document + " · " + item.score;
+      row.append(tag, document.createTextNode(item.text));
+      det.append(row);
+    }
+    frag.append(det);
+  }
+  show(frag);
+}
+</script>
+</body>
+</html>
